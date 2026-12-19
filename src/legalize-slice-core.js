@@ -2339,6 +2339,7 @@ export function legalizeSliceMesh(mb, opts = {}) {
     mmPerM: 1.0,
     centerXY: [0, 0],
     allowAutoBaseSocket: true,
+    autoBlockFromMesh: true,
     ...opts,
   });
 }
@@ -2440,10 +2441,20 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
   const originX = (gMinX + gMaxX) / 2 - (nxGrid * LEGO_BRICK_PITCH) / 2;
   const originY = (gMinY + gMaxY) / 2 - (nyGrid * LEGO_BRICK_PITCH) / 2;
 
-  const targetBlockMm = spanX > 600 ? 112 : spanX > 420 ? 88 : spanX > 280 ? 64 : (scaleDenom <= 35 ? 48 : 40);
+  const maxSpanXY = Math.max(spanX, spanY);
+  const spanZ = gMaxZ - gMinZ;
+  const autoBlockMm = (fitOpts && fitOpts.autoBlockFromMesh)
+    ? (maxSpanXY > 420 ? 112 : maxSpanXY > 280 ? 80 : maxSpanXY > 180 ? 56 : maxSpanXY > 120 ? 48 : 32)
+    : (spanX > 600 ? 112 : spanX > 420 ? 88 : spanX > 280 ? 64 : (scaleDenom <= 35 ? 48 : 40));
+  const totalFaces = allShells.reduce((acc, sh) => acc + sh.mb.faces.length, 0);
+  const targetBlockMm = (fitOpts && fitOpts.blockStepMm)
+    || ((fitOpts && fitOpts.autoBlockFromMesh && totalFaces > 50000) ? Math.max(64, autoBlockMm) : autoBlockMm);
   const staggerXMm = Math.round((targetBlockMm / 2) / LEGO_BRICK_PITCH) * LEGO_BRICK_PITCH;
   const staggerYMm = Math.max(16, Math.round((targetBlockMm * 0.4) / LEGO_BRICK_PITCH) * LEGO_BRICK_PITCH);
-  const targetDz = (gMaxZ - gMinZ) > 220 ? 32.0 : (scaleDenom <= 35 ? 19.2 : 16.0);
+  const targetDz = (fitOpts && fitOpts.layerHeightMm)
+    || ((fitOpts && fitOpts.autoBlockFromMesh)
+      ? (spanZ > 220 ? 32.0 : spanZ > 120 ? 22.4 : spanZ > 28 ? 12.8 : 9.6)
+      : (spanZ > 220 ? 32.0 : (scaleDenom <= 35 ? 19.2 : 16.0)));
 
   // Precompute true horizontal contact plane between adjacent shells (handles hanging visors/skirts like C-180!)
   const shellContacts = [];
@@ -3499,6 +3510,7 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
             p._ray = null;
             p.botSockets += resB.studCount;
             p.botJointPts = [...(p.botJointPts || []), ...resB.jointPts];
+            p.exposedBotSocketPts = [...(p.exposedBotSocketPts || []), ...resB.jointPts];
             p.components = analyzeMeshComponentsWithJoints(p.mesh, p.botJointPts, p.topJointPts || []);
             totalStuds += resB.studCount;
           }
@@ -3611,8 +3623,14 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
     let matedBot = 0;
     let matedTop = 0;
 
-    // Every bottom anti-stud must match a lower top stud AND remain strictly contained inside p's volume!
+    // Every bottom anti-stud must match a lower top stud (unless it is an exposed baseplate socket)
+    // AND remain strictly contained inside p's volume!
+    const exposedBotSet = new Set(
+      (p.exposedBotSocketPts || []).map(([ex, ey]) => `${Math.round(ex * 10)}|${Math.round(ey * 10)}`)
+    );
+    let exposedBotCount = 0;
     for (const [bx, by, bz] of (p.botJointPts || [])) {
+      const isExposedBot = exposedBotSet.has(`${Math.round(bx * 10)}|${Math.round(by * 10)}`);
       const matchedLo = pieces.some(lo =>
         lo !== p && lo.role !== 'periscope' &&
         (lo.topJointPts || []).some(([tx, ty, tz]) =>
@@ -3620,6 +3638,7 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
         )
       );
       if (matchedLo) matedBot++;
+      else if (isExposedBot) exposedBotCount++;
       else unmatedCovered++;
 
       // Check 3D anti-stud containment against ray (handles both horizontal and tilted e.g. 10% A-sikmy undersides!)
@@ -3661,7 +3680,7 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
     }
 
     p.matedConnections = matedBot + matedTop + (p.topSlots || 0);
-    if (pieces.length > 1 && p.matedConnections < 1) zeroConn++;
+    if (pieces.length > 1 && (p.matedConnections + exposedBotCount + (p.exposedTopStudPts || []).length) < 1) zeroConn++;
     if (p.matedConnections >= 2) multiConnCount++;
   }
 

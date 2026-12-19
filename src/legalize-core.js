@@ -1010,7 +1010,8 @@ function packMultiLegoParts(voxels, nx, ny, nz, { roofStuds = false } = {}) {
 export function legalizeVoxelGroups(groups, fitOpts = {}) {
   const fit = normalizeLegoFit(fitOpts);
   const roofStuds = Boolean(fitOpts && fitOpts.roofStuds);
-  const hollowCore = Boolean(fitOpts && fitOpts.hollowCore) && !(fitOpts && fitOpts.treatAsSolid);
+  const treatAsSolid = Boolean(fitOpts && fitOpts.treatAsSolid);
+  const hollowCore = Boolean(fitOpts && fitOpts.hollowCore) && !treatAsSolid;
   const periscopeCirclesMm = Array.isArray(fitOpts && fitOpts.periscopeCirclesMm)
     ? fitOpts.periscopeCirclesMm
     : [];
@@ -1097,9 +1098,12 @@ export function legalizeVoxelGroups(groups, fitOpts = {}) {
           if (colG) grassHitsCols++;
           for (let kz = 0; kz < 3; kz++) {
             const z = zBase + zFracs[kz] * LEGO_PLATE_H;
-            if (hC && isInsideSortedHits(hC, z)) cConcrete++;
-            if (hM && isInsideSortedHits(hM, z)) cMetal++;
-            if (hG && isInsideSortedHits(hG, z)) cGrass++;
+            const inHits = (h) => treatAsSolid
+              ? (h.length >= 2 && z >= h[0] && z <= h[h.length - 1])
+              : isInsideSortedHits(h, z);
+            if (hC && inHits(hC)) cConcrete++;
+            if (hM && inHits(hM)) cMetal++;
+            if (hG && inHits(hG)) cGrass++;
           }
         }
         const totalIn = cConcrete + cMetal + cGrass;
@@ -1301,9 +1305,20 @@ export function legalizeVoxelGroups(groups, fitOpts = {}) {
 }
 
 /**
- * Convenience generic entry point for a single positionsMm Float32Array (e.g. STL2LEČO).
+ * Convenience generic entry point for a single MeshBuilder or positionsMm Float32Array (e.g. STL2LEČO).
  */
-export function legalizeMesh(positionsMm, opts = {}) {
+export function legalizeMesh(input, opts = {}) {
+  let positionsMm = input;
+  if (input && Array.isArray(input.verts) && Array.isArray(input.faces)) {
+    positionsMm = new Float32Array(input.faces.length * 9);
+    let off = 0;
+    for (const [ia, ib, ic] of input.faces) {
+      const va = input.verts[ia], vb = input.verts[ib], vc = input.verts[ic];
+      positionsMm[off++] = va[0]; positionsMm[off++] = va[1]; positionsMm[off++] = va[2];
+      positionsMm[off++] = vb[0]; positionsMm[off++] = vb[1]; positionsMm[off++] = vb[2];
+      positionsMm[off++] = vc[0]; positionsMm[off++] = vc[1]; positionsMm[off++] = vc[2];
+    }
+  }
   const mat = normalizeMatGroup(opts.material || 'concrete');
   const groups = { concrete: [], metal: [], grass: [] };
   groups[mat].push(positionsMm);
