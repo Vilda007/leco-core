@@ -1,5 +1,7 @@
 # leco-core
 
+> [English version (README.en.md)](README.en.md)
+
 Sdílené generické LEČO jádro (Režim 1 voxelizér + Režim 2 přesný řezač + Manifold 3D WASM CSG + exportéry) pro projekty **[ŘOP2STL](https://github.com/Vilda007/rop2stl)** a **[STL2LEČO](https://github.com/Vilda007/stl2leco)**.
 
 Čisté ES moduly bez bundleru — navržené pro přímé spuštění v prohlížeči (včetně statického FTP hostingu) i v Node.js.
