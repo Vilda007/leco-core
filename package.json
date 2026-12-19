@@ -1,6 +1,6 @@
 {
   "name": "leco-core",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "Shared watertight LEČO 3D engine & exact slicer for ŘOP2STL and STL2LEČO"
