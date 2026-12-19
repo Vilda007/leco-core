@@ -109,7 +109,9 @@ function circleRing(cx, cy, r, segs) {
  */
 export function buildLegoBrickTemplateMm(sx, sy, hMm = LEGO_BRICK_H, fitOpts = {}, topStuds = true) {
   const { studDiamMm, sockDiamMm, studR, sockR } = normalizeLegoFit(fitOpts);
-  const key = `box_${sx}x${sy}x${hMm.toFixed(2)}_${topStuds ? 'st' : 'sm'}_${studDiamMm.toFixed(2)}_${sockDiamMm.toFixed(2)}`;
+  const bottomSockets = !fitOpts || fitOpts.bottomSockets !== false;
+  const hollowBottoms = Boolean(fitOpts && fitOpts.hollowBottoms);
+  const key = `box_${sx}x${sy}x${hMm.toFixed(2)}_${topStuds ? 'st' : 'sm'}_${bottomSockets ? (hollowBottoms ? 'hb' : 'bs') : 'bf'}_${studDiamMm.toFixed(2)}_${sockDiamMm.toFixed(2)}`;
   if (partTemplateCache.has(key)) return partTemplateCache.get(key);
 
   const mb = new MeshBuilder(1e-4);
@@ -160,14 +162,78 @@ export function buildLegoBrickTemplateMm(sx, sy, hMm = LEGO_BRICK_H, fitOpts = {
     mb.addHorizontalCap(outerCCW, [], hMm, true);
   }
 
-  mb.addHorizontalCap(outerCCW, botHolesCW, 0, false);
-  for (let s = 0; s < socksCW.length; s++) {
-    const skCW = socksCW[s];
-    const skCCW = socksCCW[s];
-    for (let k = 0; k < skCW.length; k++) {
-      mb.addVerticalWall(skCW[k], skCW[(k + 1) % skCW.length], 0, sockH);
+  if (!bottomSockets) {
+    mb.addHorizontalCap(outerCCW, [], 0, false);
+  } else if (hollowBottoms && !(sx === 1 && sy === 1)) {
+    const cavH = hMm <= (LEGO_PLATE_H + 0.5) ? LEGO_SLOPE_SOCK_H : (hMm - 1.50);
+    const wallT = Math.max(0.95, Math.min(1.60, (LEGO_BRICK_PITCH - 2 * LEGO_BRICK_INSET - sockDiamMm) / 2));
+    const cavRect = [
+      [x0 + wallT, y0 + wallT],
+      [x1 - wallT, y0 + wallT],
+      [x1 - wallT, y1 - wallT],
+      [x0 + wallT, y1 - wallT],
+    ];
+    const cavCCW = ensureCCW(cavRect);
+    const cavCW = ensureCW(cavRect);
+
+    mb.addHorizontalCap(outerCCW, [cavCW], 0, false);
+    for (let k = 0; k < cavCW.length; k++) {
+      mb.addVerticalWall(cavCW[k], cavCW[(k + 1) % cavCW.length], 0, cavH);
     }
-    mb.addHorizontalCap(skCCW, [], sockH, false);
+
+    const cavRoofHolesCW = [];
+    if (sx >= 2 && sy >= 2) {
+      const rTubeOut = Math.max(1.20, Math.SQRT2 * (LEGO_BRICK_PITCH / 2) - sockR);
+      const rTubeIn = Math.max(0.65, rTubeOut - 0.85);
+      for (let ix = 1; ix < sx; ix++) {
+        for (let iy = 1; iy < sy; iy++) {
+          const tx = ix * LEGO_BRICK_PITCH;
+          const ty = iy * LEGO_BRICK_PITCH;
+          const outRaw = circleRing(tx, ty, rTubeOut, LEGO_STUD_SEGS);
+          const inRaw = circleRing(tx, ty, rTubeIn, LEGO_STUD_SEGS);
+          const outCCW = ensureCCW(outRaw);
+          const outCW = ensureCW(outRaw);
+          const inCCW = ensureCCW(inRaw);
+          const inCW = ensureCW(inRaw);
+
+          mb.addHorizontalCap(outCCW, [inCW], 0, false);
+          for (let k = 0; k < outCCW.length; k++) {
+            mb.addVerticalWall(outCCW[k], outCCW[(k + 1) % outCCW.length], 0, cavH);
+          }
+          for (let k = 0; k < inCW.length; k++) {
+            mb.addVerticalWall(inCW[k], inCW[(k + 1) % inCW.length], 0, cavH);
+          }
+          mb.addHorizontalCap(inCCW, [], cavH, false);
+          cavRoofHolesCW.push(outCW);
+        }
+      }
+    } else {
+      const rPin = Math.max(0.65, (LEGO_BRICK_PITCH / 2) - sockR);
+      const count = Math.max(sx, sy);
+      for (let i = 1; i < count; i++) {
+        const px = sx >= 2 ? i * LEGO_BRICK_PITCH : 0.5 * LEGO_BRICK_PITCH;
+        const py = sy >= 2 ? i * LEGO_BRICK_PITCH : 0.5 * LEGO_BRICK_PITCH;
+        const pinRaw = circleRing(px, py, rPin, LEGO_STUD_SEGS);
+        const pinCCW = ensureCCW(pinRaw);
+        const pinCW = ensureCW(pinRaw);
+        mb.addHorizontalCap(pinCCW, [], 0, false);
+        for (let k = 0; k < pinCCW.length; k++) {
+          mb.addVerticalWall(pinCCW[k], pinCCW[(k + 1) % pinCCW.length], 0, cavH);
+        }
+        cavRoofHolesCW.push(pinCW);
+      }
+    }
+    mb.addHorizontalCap(cavCCW, cavRoofHolesCW, cavH, false);
+  } else {
+    mb.addHorizontalCap(outerCCW, botHolesCW, 0, false);
+    for (let s = 0; s < socksCW.length; s++) {
+      const skCW = socksCW[s];
+      const skCCW = socksCCW[s];
+      for (let k = 0; k < skCW.length; k++) {
+        mb.addVerticalWall(skCW[k], skCW[(k + 1) % skCW.length], 0, sockH);
+      }
+      mb.addHorizontalCap(skCCW, [], sockH, false);
+    }
   }
 
   partTemplateCache.set(key, mb);
@@ -1218,6 +1284,7 @@ export function legalizeVoxelGroups(groups, fitOpts = {}) {
     spec: (fitOpts && fitOpts.spec) || null,
     meta: (fitOpts && fitOpts.meta) || null,
     roofStuds,
+    hollowBottoms: Boolean(fitOpts && fitOpts.hollowBottoms),
     studDiamMm: fit.studDiamMm,
     sockDiamMm: fit.sockDiamMm,
     interlockAudit: { zeroConn, singleConn, multiConn, totalMatedPairs: finalMating.totalMatedPairs },
@@ -1257,8 +1324,8 @@ function canonicalPrintTpl(b, fitOpts = {}) {
   return { tpl: buildLegoSlopeTemplateMm(b.kind, wStuds, '+y', fitOpts), wMm: wStuds * LEGO_BRICK_PITCH, dMm: dStuds * LEGO_BRICK_PITCH };
 }
 
-export function buildBrickPrintPlate(bricks, { gapMm = 2.2, maxRowWidthMm = 205, studDiamMm, sockDiamMm } = {}) {
-  const fitOpts = { studDiamMm, sockDiamMm };
+export function buildBrickPrintPlate(bricks, { gapMm = 2.2, maxRowWidthMm = 205, studDiamMm, sockDiamMm, hollowBottoms = false } = {}) {
+  const fitOpts = { studDiamMm, sockDiamMm, hollowBottoms };
   const sorted = [...bricks].sort((a, b) => (b.sx * b.sy) - (a.sx * a.sy) || (b.sh - a.sh));
   let totalArea = 0;
   for (const b of sorted) {
@@ -1290,8 +1357,8 @@ export function buildBrickPrintPlate(bricks, { gapMm = 2.2, maxRowWidthMm = 205,
   };
 }
 
-export function buildBrickPrintPlates(bricks, { gapMm = 2.2, maxW = 205, maxD = 205, studDiamMm, sockDiamMm } = {}) {
-  const fitOpts = { studDiamMm, sockDiamMm };
+export function buildBrickPrintPlates(bricks, { gapMm = 2.2, maxW = 205, maxD = 205, studDiamMm, sockDiamMm, hollowBottoms = false } = {}) {
+  const fitOpts = { studDiamMm, sockDiamMm, hollowBottoms };
   const sorted = [...bricks].sort((a, b) => (b.sx * b.sy) - (a.sx * a.sy) || (b.sh - a.sh));
   const plates = [];
   let mb = new MeshBuilder(1e-4);
@@ -1323,7 +1390,7 @@ export function buildBrickPrintPlates(bricks, { gapMm = 2.2, maxW = 205, maxD = 
 }
 
 export function buildBrickLayerMesh(kit, stepIdx, fitOpts = null) {
-  const fit = fitOpts || { studDiamMm: kit.studDiamMm, sockDiamMm: kit.sockDiamMm };
+  const fit = fitOpts || { studDiamMm: kit.studDiamMm, sockDiamMm: kit.sockDiamMm, hollowBottoms: Boolean(kit.hollowBottoms) };
   const mb = new MeshBuilder(1e-4);
   let count = 0;
   for (const b of kit.bricks) {
@@ -1474,7 +1541,7 @@ export function buildZipArchive(entries) {
 }
 
 export function buildPartsOnlyZip(kit, tag = 'rop2stl-leco') {
-  const fitOpts = { studDiamMm: kit.studDiamMm, sockDiamMm: kit.sockDiamMm };
+  const fitOpts = { studDiamMm: kit.studDiamMm, sockDiamMm: kit.sockDiamMm, hollowBottoms: Boolean(kit.hollowBottoms) };
   const entries = [{ name: 'soupiska-a-navod-BOM.txt', data: buildBomText(kit) }];
   for (const tk of kit.uniqueTypes) {
     const [kind, dims] = tk.split(':');
@@ -1492,7 +1559,7 @@ export function buildPartsOnlyZip(kit, tag = 'rop2stl-leco') {
 }
 
 export function buildLegalizeZip(kit, tag = 'rop2stl-leco') {
-  const fitOpts = { studDiamMm: kit.studDiamMm, sockDiamMm: kit.sockDiamMm };
+  const fitOpts = { studDiamMm: kit.studDiamMm, sockDiamMm: kit.sockDiamMm, hollowBottoms: Boolean(kit.hollowBottoms) };
   const entries = [];
   entries.push({ name: 'soupiska-a-navod-BOM.txt', data: buildBomText(kit) });
 
