@@ -1128,7 +1128,8 @@ export function addLegoSocketCap(mb, outerCCW, holeCWs = [], z, socketPts = [], 
  * studs se vynechávají u stěn a otvorů (LEGO_MARGIN), stud dno = welded na otvor v capě.
  */
 export function addLegoFloorTop(mb, outerCCW, holeCWs = [], z, lego = false, mmPerM = 1) {
-  if (!lego) { mb.addHorizontalCap(outerCCW, holeCWs, z, true); return; }
+  if (!lego) { mb.addHorizontalCap(outerCCW, holeCWs, z, true); return []; }
   const pts = computeLegoGridPoints(outerCCW, holeCWs, mmPerM, { marginMm: LEGO_MARGIN });
   addLegoStudCap(mb, outerCCW, holeCWs, z, pts, mmPerM, LEGO_H);
+  return pts;
 }

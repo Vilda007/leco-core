@@ -1145,6 +1145,35 @@ function nudgeCutsAwayFromPoints(cuts, pts, minClearMm, minBound, maxBound) {
   return out.sort((a, b) => a - b);
 }
 
+/**
+ * Hlášení rop2stl #9: move x/y piece cut planes into the nearest JOINT GAP between
+ * engine-placed stud centers so a cut never bisects a stud ring (minClear around every
+ * center). Deterministic: the gap position closest to the original plane wins; planes
+ * already clear stay put.
+ */
+function nudgeCutsBetweenJointGaps(cuts, pts, minClearMm, minBound, maxBound) {
+  if (!pts || !pts.length) return cuts;
+  const sorted = [...new Set(pts.map((v) => Math.round(v * 1000) / 1000))].sort((a, b) => a - b);
+  const gaps = [];
+  for (let i = 0; i + 1 < sorted.length; i++) {
+    if (sorted[i + 1] - sorted[i] >= minClearMm * 2 + 0.05) gaps.push((sorted[i] + sorted[i + 1]) / 2);
+  }
+  gaps.unshift(sorted[0] - minClearMm - 8);
+  gaps.push(sorted[sorted.length - 1] + minClearMm + 8);
+  const loB = minBound + 14, hiB = maxBound - 14;
+  const out = [];
+  for (const c0 of cuts) {
+    if (c0 >= loB && c0 <= hiB && sorted.every((p) => Math.abs(c0 - p) >= minClearMm)) { out.push(c0); continue; }
+    let best = null, bestD = Infinity;
+    for (const g of gaps) {
+      const d = Math.abs(g - c0);
+      if (d < bestD && g >= loB && g <= hiB && sorted.every((p) => Math.abs(g - p) >= minClearMm)) { best = g; bestD = d; }
+    }
+    out.push(best !== null ? best : c0);
+  }
+  return out.sort((a, b) => a - b);
+}
+
 // ============================================================================
 // 3. UNIFIED MULTI-STORY SLICER WITH AUTOMATIC SLIVER MERGING & 100% CONNECTORS
 // ============================================================================
@@ -2359,6 +2388,13 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
   const isCorrugated = Boolean(fitOpts && fitOpts.isCorrugated);
   const allowMultiLayerRoofStuds = Boolean(fitOpts && fitOpts.allowMultiLayerRoofStuds);
   const thinDenseCore = Boolean(fitOpts && fitOpts.thinDenseCore);
+  // Hlášení rop2stl #9: engine-placed LEČO studs/sockets ([x,y,z0,z1] mm) that the x/y
+  // piece cuts must NOT bisect — cuts are nudged into the joint gaps instead.
+  const avoidJointPts = Array.isArray(fitOpts && fitOpts.avoidJointPts)
+    ? fitOpts.avoidJointPts.filter((a) => Array.isArray(a) && a.length >= 4 &&
+        Number.isFinite(a[0]) && Number.isFinite(a[1]) && Number.isFinite(a[2]) && Number.isFinite(a[3]))
+    : [];
+  const jointClearMm = Math.max(fit.studR, fit.sockR) + 0.36;
 
   const allRaw = [...concreteRaw, ...topAddonRaw];
   if (!allRaw.length) return null;
@@ -2480,7 +2516,13 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
     const shSpan = Math.max(1, zEnd - zStart);
 
     const minCourseH = 9.6;
-    const internalCuts = chooseOptimalZCutPlanes(sh, zStart, zEnd, targetDz, minCourseH);
+    let internalCuts = chooseOptimalZCutPlanes(sh, zStart, zEnd, targetDz, minCourseH);
+    // Hlášení rop2stl #9: a horizontal z-cut slicing straight through a standing engine stud
+    // (z-cand inside the stud band at its xy) is avoided when alternatives exist.
+    if (avoidJointPts.length && internalCuts.length) {
+      const safe = internalCuts.filter((z) => !avoidJointPts.some(([, , z0, z1]) => z > z0 + 0.15 && z < z1 - 0.1));
+      if (safe.length) internalCuts = safe;
+    }
     const nCourses = internalCuts.length + 1;
 
     for (let ci = 0; ci < nCourses; ci++) {
@@ -2525,6 +2567,18 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
       const Lsh = layers[iz].sh;
       xc = nudgeCutsAwayFromParallelWalls(xc, 0, Lsh.mb, 5.8, Lsh.bb.minX, Lsh.bb.maxX, Lsh.role === 'strecha' ? null : [layers[iz].zBotCut, layers[iz].zTopCut]);
       yc = nudgeCutsAwayFromParallelWalls(yc, 1, Lsh.mb, 5.8, Lsh.bb.minY, Lsh.bb.maxY, Lsh.role === 'strecha' ? null : [layers[iz].zBotCut, layers[iz].zTopCut]);
+      // Hlášení rop2stl #9: the layer's x/y cuts must fall between engine studs whose
+      // z-band overlaps this layer — otherwise the vertical cut bisects the stud ring.
+      if (avoidJointPts.length) {
+        const zLo = (layers[iz].zBotCut != null ? layers[iz].zBotCut : Lsh.bb.minZ) - 0.4;
+        const zHi = (layers[iz].zTopCut != null ? layers[iz].zTopCut : Lsh.bb.maxZ) + 0.4;
+        const sxPts = [], syPts = [];
+        for (const [px, py, pz0, pz1] of avoidJointPts) {
+          if (pz1 >= zLo && pz0 <= zHi) { sxPts.push(px); syPts.push(py); }
+        }
+        if (sxPts.length) xc = nudgeCutsBetweenJointGaps(xc, sxPts, jointClearMm, gMinX, gMaxX);
+        if (syPts.length) yc = nudgeCutsBetweenJointGaps(yc, syPts, jointClearMm, gMinY, gMaxY);
+      }
       layerXCuts.push(xc);
       layerYCuts.push(yc);
     }
