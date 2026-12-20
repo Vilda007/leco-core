@@ -10,7 +10,7 @@
 import { MeshBuilder } from '../src/polygon-ops.js';
 import { loadManifold, measureSolidOverlap } from '../src/csg-manifold.js';
 import {
-  LEGO_BRICK_H, LEGO_STUD_DIAM_DEFAULT, LEGO_SOCK_DIAM_DEFAULT,
+  LEGO_BRICK_H, LEGO_STUD_DIAM_DEFAULT, LEGO_SOCK_DIAM_DEFAULT, LEGO_STUD_R, LEGO_SOCK_R,
   normalizeLegoFit, buildLegoBrickTemplateMm, buildLegoSlopeTemplateMm,
   buildLegoCalibrationPlateMm, legalizeMesh, buildBomText, buildLegalizeZip,
 } from '../src/legalize-core.js';
@@ -108,8 +108,10 @@ console.log('\n=== 3. MODE 1: GENERIC legalizeMesh() ===');
 console.log('\n=== 4. MODE 2: GENERIC legalizeSliceMesh() (WASM + PURE-JS + 3D CSG COLLISION CHECK) ===');
 {
   const csg = await loadManifold();
+  const kit2Pieces = [];
   for (const [label, csgArg] of [['WASM', csg], ['pure-JS', null]]) {
     const kit2 = legalizeSliceMesh(box, { csg: csgArg, roofStuds: true, bottomAntistuds: true });
+    kit2Pieces.push(kit2);
     check(kit2 && kit2.totalPieces > 0 && kit2.usedWasm === Boolean(csgArg),
       `Mode 2 (${label}): ${kit2?.totalPieces} pieces, usedWasm=${kit2?.usedWasm}`);
     check(kit2.pieces.every(p => p.qa.watertight), `Mode 2 (${label}): all pieces 100% watertight`);
@@ -154,6 +156,22 @@ console.log('\n=== 4. MODE 2: GENERIC legalizeSliceMesh() (WASM + PURE-JS + 3D C
   const vOff = sOff.pieces.reduce((a, p) => a + p.qa.volume, 0);
   const vOn = sOn.pieces.reduce((a, p) => a + p.qa.volume, 0);
   check(vOn > vOff + 5000, `Mode 2 treatAsSolid strips cavity (${Math.round(vOff)} -> ${Math.round(vOn)} mm³)`);
+
+  // Hlášení #9 (rop2stl): joint rings (studs Ø5.00 / sockets Ø5.20) must sit FULLY inside
+  // their piece footprint — repair-carved joints near piece edges used to produce half-studs at seams.
+  const jE = Math.max(LEGO_STUD_R, LEGO_SOCK_R) + 0.0;
+  let badJoints = 0;
+  let piecesChecked = 0;
+  for (const kit of [...kit2Pieces, kMulti]) {
+    for (const p of kit.pieces) {
+      piecesChecked++;
+      for (const pt of [...(p.topJointPts || []), ...(p.botJointPts || [])]) {
+        if (pt[0] < p.bbox.minX + jE || pt[0] > p.bbox.maxX - jE ||
+            pt[1] < p.bbox.minY + jE || pt[1] > p.bbox.maxY - jE) badJoints++;
+      }
+    }
+  }
+  check(badJoints === 0, `Mode 2: 0 joint rings crossing piece boundaries (${piecesChecked} pieces checked)`);
 }
 
 console.log(`\nQA LECO-CORE: PASS=${pass} FAIL=${fail}`);

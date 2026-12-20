@@ -1938,12 +1938,15 @@ function clipSingleBodyWithJoints(xyBodyMb, zBotCut, zTopCut, botPts, topPts, pr
   let topJointPts = [];
   const studR = (fit && fit.studR) || LEGO_STUD_R;
   const sockR = (fit && fit.sockR) || LEGO_SOCK_R;
+  // Joint-edge clearance: ring must fit INSIDE the piece footprint (hlášení #9 — half-studs at piece seams).
+  // Old constant 2.4 mm dates from Ø4.5 joints; with studs Ø5.00/sockets Ø5.20 the ring radius is 2.5/2.6!
+  const jR = Math.max(studR, sockR) + 0.36;
   const hadBotCut = zBotCut !== null && (preserveHangingBot ? (b0.minZ <= zBotCut + 0.08 && b0.maxZ > zBotCut + 0.5) : (b0.minZ < zBotCut - 0.02));
   const hadTopCut = zTopCut !== null && b0.maxZ > zTopCut + 0.02;
 
   if (hadBotCut) {
     const subBot = botPts.filter(([gx, gy]) =>
-      gx > b0.minX + 2.4 && gx < b0.maxX - 2.4 && gy > b0.minY + 2.4 && gy < b0.maxY - 2.4
+      gx > b0.minX + jR && gx < b0.maxX - jR && gy > b0.minY + jR && gy < b0.maxY - jR
     );
     const botRay = (!preserveHangingBot && subBot.length > 0) ? buildPieceRay(mb, b0) : null;
     const resB = preserveHangingBot
@@ -1958,7 +1961,7 @@ function clipSingleBodyWithJoints(xyBodyMb, zBotCut, zTopCut, botPts, topPts, pr
   let preTopMb = mb;
   if (hadTopCut) {
     const subTop = topPts.filter(([gx, gy]) =>
-      gx > b0.minX + 2.4 && gx < b0.maxX - 2.4 && gy > b0.minY + 2.4 && gy < b0.maxY - 2.4
+      gx > b0.minX + jR && gx < b0.maxX - jR && gy > b0.minY + jR && gy < b0.maxY - jR
     );
     const resT = clipMeshByPlane(mb, 2, zTopCut, false, { mode: 'studs', candidatePts: subTop, studR, sockR });
     mb = resT.mesh;
@@ -2647,6 +2650,8 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
   }
 
   // Pass 2: Symmetric 2-way concrete-to-concrete 1-to-1 seam synchronization!
+  // Repair carves (studs/sockets) must keep the full joint ring inside the piece footprint (hlášení #9).
+  const jE = Math.max(fit.studR, fit.sockR) + 0.36;
   let interlockRepaired = 0;
   for (let iz = 0; iz < layers.length - 1; iz++) {
     const lows = pieces.filter(p => p.iz === iz);
@@ -2678,7 +2683,7 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
         // 2) Covered solidly by an upper piece without socket yet? Try carving!
         const coverHr = highRays.find(hr => {
           const hb = hr.p.bbox;
-          if (sx < hb.minX + 0.1 || sx > hb.maxX - 0.1 || sy < hb.minY + 0.1 || sy > hb.maxY - 0.1) return false;
+          if (sx < hb.minX + jE || sx > hb.maxX - jE || sy < hb.minY + jE || sy > hb.maxY - jE) return false;
           const hh = verticalRayHits(hr.ray, sx, sy);
           return hh && hh.length >= 2 && Math.abs(hh[0] - zS) <= 0.45;
         });
@@ -2717,7 +2722,7 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
         }
         const coverLr = lowRays.find(lr => {
           const lb = lr.p.bbox;
-          return bx > lb.minX + 2.4 && bx < lb.maxX - 2.4 && by > lb.minY + 2.4 && by < lb.maxY - 2.4 && lr.p.hadTopCut;
+          return bx > lb.minX + jE && bx < lb.maxX - jE && by > lb.minY + jE && by < lb.maxY - jE && lr.p.hadTopCut;
         });
         if (coverLr && coverLr.p.zTopCut !== null) {
           const resS = carvePlanarSurfaceJoints(coverLr.p.mesh, coverLr.ray, 'top', [{ x: bx, y: by, r: fit.studR, depth: LEGO_STUD_H, isStud: true }], { zTarget: coverLr.p.zTopCut, zTol: 0.14 });
