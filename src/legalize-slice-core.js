@@ -1504,7 +1504,7 @@ function nudgeCutsAwayFromParallelWalls(cuts, axis, mb, minClearMm, minB, maxB, 
       continue;
     }
     let picked = null;
-    for (let step = 0.8; step <= 10.4; step += 0.8) {
+    for (let step = LEGO_BRICK_PITCH; step <= 16.0; step += LEGO_BRICK_PITCH) {
       for (const sgn of [-1, +1]) {
         const cand = c + sgn * step;
         if (cand <= minB + minEdge || cand >= maxB - minEdge) continue;
@@ -4322,64 +4322,60 @@ function carveConeLogoOnBottom(mb, botJointPts = [], sockR = LEGO_SOCK_R, { dryR
     const zFn = (x, y) => plane.a * x + plane.b * y + plane.c;
 
     for (const g of groups) {
-      const placement = findConeLogoPlacement(g.outerCCW, g.holesCW, botJointPts, sockR);
-      if (!placement) continue;
-
-      if (!ray) ray = buildPieceRay(mb, bb);
-      let thickOk = true;
-      for (const sh of placement.shapes) {
-        for (const [px, py] of sh.ccw) {
-          const z0 = zFn(px, py);
-          if (!isContinuouslySolidZ(ray, px, py, z0 + 0.04, z0 + CONE_LOGO_DEPTH + 0.55)) {
-            thickOk = false;
-            break;
-          }
-        }
-        if (!thickOk) break;
-      }
-      if (!thickOk) continue;
-
-      if (dryRun) {
-        return { mesh: mb, placed: true, cx: placement.cx, cy: placement.cy };
-      }
-
-      const replaceSet = new Set(faces);
-      const out = new MeshBuilder(1e-4);
-      for (let i = 0; i < verts.length; i++) out.verts.push([verts[i][0], verts[i][1], verts[i][2]]);
-      for (let i = 0; i < mb.faces.length; i++) {
-        if (!replaceSet.has(i)) {
-          const f = mb.faces[i];
-          out.faces.push([f[0], f[1], f[2]]);
-        }
-      }
-
-      for (const og of groups) {
-        const extraHoles = og === g ? placement.shapes.map(s => s.cw) : [];
-        const { points, triangles } = triangulateCapWatertight(og.outerCCW, [...og.holesCW, ...extraHoles]);
-        const vIdx = points.map((pt) => {
-          if (pt[2] !== undefined) return pt[2];
-          return out.addVertex(pt[0], pt[1], zFn(pt[0], pt[1]));
-        });
-        for (const [t0, t1, t2] of triangles) {
-          out.faces.push([vIdx[t0], vIdx[t2], vIdx[t1]]);
-        }
-        if (og === g) {
-          for (const sh of placement.shapes) {
-            const cw = sh.cw;
-            const ccw = sh.ccw;
-            const zCeil = Math.max(...cw.map(pt => zFn(pt[0], pt[1]))) + CONE_LOGO_DEPTH;
-            for (let k = 0; k < cw.length; k++) {
-              const p0 = cw[k], p1 = cw[(k + 1) % cw.length];
-              const z0 = zFn(p0[0], p0[1]), z1 = zFn(p1[0], p1[1]);
-              out.addQuadPts([p0[0], p0[1], z0], [p1[0], p1[1], z1], [p1[0], p1[1], zCeil], [p0[0], p0[1], zCeil]);
+      const rejected = [];
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const placement = findConeLogoPlacement(g.outerCCW, g.holesCW, botJointPts, sockR, (shapes, cx, cy) => {
+          if (rejected.some(([rx, ry]) => Math.hypot(rx - cx, ry - cy) < 2.0)) return false;
+          if (!ray) ray = buildPieceRay(mb, bb);
+          for (const sh of shapes) {
+            for (const [px, py] of sh.ccw) {
+              const z0 = zFn(px, py);
+              if (!isContinuouslySolidZ(ray, px, py, z0 + 0.04, z0 + CONE_LOGO_DEPTH + 0.55)) return false;
             }
-            out.addHorizontalCap(ccw, [], zCeil, false);
+          }
+          return true;
+        });
+        if (!placement) break;
+
+        const replaceSet = new Set(faces);
+        const out = new MeshBuilder(1e-4);
+        for (let i = 0; i < verts.length; i++) out.verts.push([verts[i][0], verts[i][1], verts[i][2]]);
+        for (let i = 0; i < mb.faces.length; i++) {
+          if (!replaceSet.has(i)) {
+            const f = mb.faces[i];
+            out.faces.push([f[0], f[1], f[2]]);
           }
         }
-      }
 
-      if (out.verifyManifold().watertight) {
-        return { mesh: out, placed: true, cx: placement.cx, cy: placement.cy };
+        for (const og of groups) {
+          const extraHoles = og === g ? placement.shapes.map(s => s.cw) : [];
+          const { points, triangles } = triangulateCapWatertight(og.outerCCW, [...og.holesCW, ...extraHoles]);
+          const vIdx = points.map((pt) => {
+            if (pt[2] !== undefined) return pt[2];
+            return out.addVertex(pt[0], pt[1], zFn(pt[0], pt[1]));
+          });
+          for (const [t0, t1, t2] of triangles) {
+            out.faces.push([vIdx[t0], vIdx[t2], vIdx[t1]]);
+          }
+          if (og === g) {
+            for (const sh of placement.shapes) {
+              const cw = sh.cw;
+              const ccw = sh.ccw;
+              const zCeil = Math.max(...cw.map(pt => zFn(pt[0], pt[1]))) + CONE_LOGO_DEPTH;
+              for (let k = 0; k < cw.length; k++) {
+                const p0 = cw[k], p1 = cw[(k + 1) % cw.length];
+                const z0 = zFn(p0[0], p0[1]), z1 = zFn(p1[0], p1[1]);
+                out.addQuadPts([p0[0], p0[1], z0], [p1[0], p1[1], z1], [p1[0], p1[1], zCeil], [p0[0], p0[1], zCeil]);
+              }
+              out.addHorizontalCap(ccw, [], zCeil, false);
+            }
+          }
+        }
+
+        if (out.verifyManifold().watertight) {
+          return { mesh: out, placed: true, cx: placement.cx, cy: placement.cy };
+        }
+        rejected.push([placement.cx, placement.cy]);
       }
     }
   }

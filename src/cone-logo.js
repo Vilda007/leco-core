@@ -163,7 +163,7 @@ function polyCentroid2D(poly) {
  * Find a valid placement (cx, cy, rot, shapes) for the constant-size cone logo on a planar bottom cap,
  * strictly inside `outerPoly` (and outside any `existingHoles`), and clear of all `botSockets`!
  */
-export function findConeLogoPlacement(outerPoly, existingHoles = [], botSockets = [], sockR = 2.60) {
+export function findConeLogoPlacement(outerPoly, existingHoles = [], botSockets = [], sockR = 2.60, acceptFn = null) {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   for (const [x, y] of outerPoly) {
     if (x < minX) minX = x; if (x > maxX) maxX = x;
@@ -175,9 +175,8 @@ export function findConeLogoPlacement(outerPoly, existingHoles = [], botSockets 
   const cy0 = (minY + maxY) / 2;
   const [centX, centY] = polyCentroid2D(outerPoly);
   const edgeMargin = 0.22;
-  const minSocketDist = sockR + 0.22;
 
-  const isClear = (cx, cy, rIdx) => {
+  const isClear = (cx, cy, rIdx, minSocketDist, holeMargin) => {
     const hw = (rIdx % 2 === 1 ? CONE_LOGO_H : CONE_LOGO_W) / 2;
     const hh = (rIdx % 2 === 1 ? CONE_LOGO_W : CONE_LOGO_H) / 2;
     if (cx - hw < minX + edgeMargin || cx + hw > maxX - edgeMargin ||
@@ -194,7 +193,7 @@ export function findConeLogoPlacement(outerPoly, existingHoles = [], botSockets 
           if (!pointInPoly2D(sx, sy, outerPoly)) return null;
           if (distToPolyEdges2D(sx, sy, outerPoly) < edgeMargin) return null;
           for (const h of existingHoles) {
-            if (pointInPoly2D(sx, sy, h) || distToPolyEdges2D(sx, sy, h) < edgeMargin) return null;
+            if (pointInPoly2D(sx, sy, h) || distToPolyEdges2D(sx, sy, h) < holeMargin) return null;
           }
         }
         for (const [bx, by] of botSockets) {
@@ -240,11 +239,13 @@ export function findConeLogoPlacement(outerPoly, existingHoles = [], botSockets 
   gridPts.sort((a, b) => a[2] - b[2]);
   for (const [gx, gy] of gridPts) candidates.push([gx, gy]);
 
-  for (const rIdx of [0, 2, 1, 3]) {
-    for (const [cx, cy] of candidates) {
-      const shapes = isClear(cx, cy, rIdx);
-      if (shapes) {
-        return { cx, cy, rotated90: (rIdx % 2) === 1, rotIdx: rIdx, shapes };
+  for (const [minSock, hMarg] of [[sockR + 0.22, 0.22], [sockR + 0.10, 0.10]]) {
+    for (const rIdx of [0, 2, 1, 3]) {
+      for (const [cx, cy] of candidates) {
+        const shapes = isClear(cx, cy, rIdx, minSock, hMarg);
+        if (shapes && (!acceptFn || acceptFn(shapes, cx, cy))) {
+          return { cx, cy, rotated90: (rIdx % 2) === 1, rotIdx: rIdx, shapes };
+        }
       }
     }
   }
