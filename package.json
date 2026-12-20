@@ -2,6 +2,10 @@
   "name": "leco-core",
   "version": "1.0.0",
   "private": true,
+  "license": "CC-BY-NC-SA-4.0",
   "type": "module",
-  "description": "Shared watertight LEČO 3D engine & exact slicer for ŘOP2STL and STL2LEČO"
+  "description": "Shared watertight LEČO 3D engine & exact slicer for ŘOP2STL and STL2LEČO",
+  "scripts": {
+    "qa": "node test/qa-leco-core.mjs"
+  }
 }
