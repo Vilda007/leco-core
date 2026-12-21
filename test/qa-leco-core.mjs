@@ -7,15 +7,18 @@
 //   4. Mode 2 generic legalizeSliceMesh() in BOTH Manifold WASM and pure-JS modes (watertight, 0 unresolved,
 //      100% Traffic Cone logos, bottomAntistuds, treatAsSolid, 0 pairwise 3D CSG collisions, neutral STL headers).
 
-import { MeshBuilder } from '../src/polygon-ops.js';
-import { loadManifold, measureSolidOverlap } from '../src/csg-manifold.js';
+import {
+  MeshBuilder, ensureCCW, ensureCW,
+  addLegoStudCap, addLegoSocketCap, computeLegoGridPoints, LEGO_H, LEGO_SOCKET_CLEAR_H,
+} from '../src/polygon-ops.js';
+import { loadManifold, measureSolidOverlap, createCsgScope, unionMbToManifold } from '../src/csg-manifold.js';
 import {
   LEGO_BRICK_H, LEGO_STUD_DIAM_DEFAULT, LEGO_SOCK_DIAM_DEFAULT, LEGO_STUD_R, LEGO_SOCK_R,
   normalizeLegoFit, buildLegoBrickTemplateMm, buildLegoSlopeTemplateMm,
   buildLegoCalibrationPlateMm, legalizeMesh, buildBomText, buildLegalizeZip,
 } from '../src/legalize-core.js';
 import {
-  legalizeSliceMesh, buildSlicedBomText, buildSlicedZip,
+  legalizeSliceMesh, sliceShellsIntoLegoPieces, buildSlicedBomText, buildSlicedZip,
 } from '../src/legalize-slice-core.js';
 
 let pass = 0;
@@ -172,6 +175,103 @@ console.log('\n=== 4. MODE 2: GENERIC legalizeSliceMesh() (WASM + PURE-JS + 3D C
     }
   }
   check(badJoints === 0, `Mode 2: 0 joint rings crossing piece boundaries (${piecesChecked} pieces checked)`);
+}
+
+console.log('\n=== 5. MODE 2: NATIVE ENGINE STUDS/SOCKETS & 8mm GRID ALIGNMENT (HLÁŠENÍ #9) ===');
+{
+  const csg = await loadManifold();
+  // Build a 2-shell hollow korpus + lid (strecha) + top turf (grass) with native engine LEČO studs & sockets,
+  // offset by a non-8mm-multiple Y center (simulating A-180 centerXY = [0, -43.23])!
+  const outer = ensureCCW([[-60, -86.46], [60, -86.46], [60, 0], [-60, 0]]);
+  const inner = ensureCW([[-32, -62], [32, -62], [32, -24], [-32, -24]]);
+  const rimPts = computeLegoGridPoints(outer, [inner], 1.0, { marginMm: 3.0 });
+  const roofPts = computeLegoGridPoints(ensureCCW([[-44, -70], [44, -70], [44, -16], [-44, -16]]), [], 1.0, { marginMm: 3.0 });
+
+  const korpus = new MeshBuilder(1e-4);
+  korpus.addHorizontalCap(outer, [], 0, false);
+  for (let i = 0; i < outer.length; i++) korpus.addVerticalWall(outer[i], outer[(i + 1) % outer.length], 0, 48);
+  const innerCCW = ensureCCW([...inner]);
+  const floorPts = computeLegoGridPoints(innerCCW, [], 1.0, { marginMm: 4.0 });
+  addLegoStudCap(korpus, innerCCW, [], 10, floorPts, 1.0, LEGO_H);
+  for (let i = 0; i < inner.length; i++) korpus.addVerticalWall(inner[i], inner[(i + 1) % inner.length], 10, 48);
+  addLegoStudCap(korpus, outer, [inner], 48, rimPts, 1.0, LEGO_H);
+
+  const strecha = new MeshBuilder(1e-4);
+  addLegoSocketCap(strecha, outer, [], 48, rimPts, 1.0, LEGO_H + LEGO_SOCKET_CLEAR_H);
+  for (let i = 0; i < outer.length; i++) strecha.addVerticalWall(outer[i], outer[(i + 1) % outer.length], 48, 64);
+  addLegoStudCap(strecha, outer, [], 64, roofPts, 1.0, LEGO_H);
+
+  const grassOuter = ensureCCW([[-46, -72], [46, -72], [46, -14], [-46, -14]]);
+  const grass = new MeshBuilder(1e-4);
+  addLegoSocketCap(grass, grassOuter, [], 64, roofPts, 1.0, LEGO_H + LEGO_SOCKET_CLEAR_H);
+  for (let i = 0; i < grassOuter.length; i++) grass.addVerticalWall(grassOuter[i], grassOuter[(i + 1) % grassOuter.length], 64, 70);
+  addLegoStudCap(grass, grassOuter, [], 70, roofPts, 1.0, LEGO_H);
+
+  check(korpus.verifyManifold().watertight && strecha.verifyManifold().watertight && grass.verifyManifold().watertight,
+    `Synthetic 3-shell LEČO assembly watertight (floor=${floorPts.length}, rim=${rimPts.length}, roof=${roofPts.length})`);
+
+  const centerXY = [0, -43.23];
+  for (const [label, csgArg] of [['WASM', csg], ['pure-JS', null]]) {
+    const kit = sliceShellsIntoLegoPieces(
+      [{ key: 'concrete', role: 'korpus', mb: korpus }, { key: 'concrete', role: 'strecha', mb: strecha }],
+      [{ key: 'grass', role: 'grass', mb: grass }],
+      { csg: csgArg, mmPerM: 1.0, centerXY, scaleDenom: 48 }
+    );
+    check(kit && kit.totalPieces > 4 && kit.pieces.every(p => p.qa.watertight),
+      `Native LEČO 3-shell (${label}): ${kit?.totalPieces} watertight pieces`);
+    check(kit.interlockAudit.unresolved === 0,
+      `Native LEČO 3-shell (${label}): unresolved=${kit.interlockAudit.unresolved}`);
+    check(kit.coneLogosPlaced === kit.totalPieces,
+      `Native LEČO 3-shell (${label}): 100% Cone logos (${kit.coneLogosPlaced}/${kit.totalPieces})`);
+
+    // Exact CSG volume audit of EVERY engine stud (floor + rim + roof + grass top): 100% WHOLE, 0 SPLIT, 0 LOST!
+    const allEngineStuds = [
+      ...floorPts.map(([x, y]) => [x - centerXY[0], y - centerXY[1], 10, 10 + LEGO_H]),
+      ...rimPts.map(([x, y]) => [x - centerXY[0], y - centerXY[1], 48, 48 + LEGO_H]),
+      ...roofPts.map(([x, y]) => [x - centerXY[0], y - centerXY[1], 64, 64 + LEGO_H]),
+      ...roofPts.map(([x, y]) => [x - centerXY[0], y - centerXY[1], 70, 70 + LEGO_H]),
+    ];
+    const scope = createCsgScope();
+    let whole = 0, split = 0, lost = 0, overlaps = 0;
+    try {
+      const mfs = kit.pieces.map(p => ({ p, mf: unionMbToManifold(csg, p.mesh, 1.0, scope, 0.005) }));
+      for (const [sx, sy, z0, z1] of allEngineStuds) {
+        const cyl = scope.track(csg.Manifold.cylinder(z1 - z0, 2.4, -1, 12).translate([sx, sy, z0]));
+        const cVol = cyl.volume();
+        let maxF = 0, sumF = 0;
+        for (const pm of mfs) {
+          const bb = pm.p.bbox;
+          if (sx + 2.5 < bb.minX || sx - 2.5 > bb.maxX || sy + 2.5 < bb.minY || sy - 2.5 > bb.maxY || z1 < bb.minZ || z0 > bb.maxZ) continue;
+          const inter = scope.track(pm.mf.intersect(cyl));
+          if (!inter.isEmpty()) {
+            const f = inter.volume() / cVol;
+            if (f > maxF) maxF = f;
+            sumF += f;
+          }
+        }
+        if (maxF >= 0.85) whole++;
+        else if (sumF >= 0.10) split++;
+        else lost++;
+      }
+      for (let i = 0; i < mfs.length; i++) {
+        for (let j = i + 1; j < mfs.length; j++) {
+          const a = mfs[i].p.bbox, b = mfs[j].p.bbox;
+          if (a.maxX < b.minX || b.maxX < a.minX || a.maxY < b.minY || b.maxY < a.minY || a.maxZ < b.minZ || b.maxZ < a.minZ) continue;
+          const ov = scope.track(mfs[i].mf.intersect(mfs[j].mf));
+          if (!ov.isEmpty() && ov.volume() > 0.05) {
+            const ob = ov.boundingBox();
+            const minSpan = Math.min(ob.max[0] - ob.min[0], ob.max[1] - ob.min[1], ob.max[2] - ob.min[2]);
+            if (minSpan > 0.05) overlaps++;
+          }
+        }
+      }
+    } finally {
+      scope.dispose();
+    }
+    check(whole === allEngineStuds.length && split === 0 && lost === 0,
+      `Native LEČO 3-shell (${label}): CSG stud audit ${whole}/${allEngineStuds.length} WHOLE, split=${split}, lost=${lost}`);
+    check(overlaps === 0, `Native LEČO 3-shell (${label}): 0 pairwise 3D piece collisions`);
+  }
 }
 
 console.log(`\nQA LECO-CORE: PASS=${pass} FAIL=${fail}`);

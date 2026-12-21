@@ -1192,7 +1192,78 @@ function scaleMeshToMm(srcMb, mmPerM, offsetXY, offsetZ = 0) {
     const [a, b, c] = srcMb.faces[i];
     dst.addTri(vMap[a], vMap[b], vMap[c]);
   }
+  if (Array.isArray(srcMb._lecoJoints) && srcMb._lecoJoints.length) {
+    dst._lecoJoints = srcMb._lecoJoints.map(j => ({
+      x: j.x * mmPerM - offsetXY[0],
+      y: j.y * mmPerM - offsetXY[1],
+      z0: j.z0 * mmPerM - offsetZ,
+      z1: j.z1 * mmPerM - offsetZ,
+      r: j.r * mmPerM,
+      kind: j.kind,
+    }));
+  }
   return dst;
+}
+
+/**
+ * Align a slicer grid origin (`origin + k * pitch` = cut planes, `origin + (k + 0.5) * pitch` = studs)
+ * to the dominant 8 mm lattice phase of engine-placed LEČO joints so cuts naturally land at the exact
+ * midpoint (`+pitch/2`) between engine studs and slicer studs share the same global 8 mm grid.
+ */
+function alignOriginToJointPhase(origin, vals, pitch = LEGO_BRICK_PITCH) {
+  if (!vals || !vals.length) return origin;
+  const buckets = new Map();
+  for (const v of vals) {
+    const m = ((v % pitch) + pitch) % pitch;
+    const key = Math.round(m * 20) % Math.round(pitch * 20);
+    let b = buckets.get(key);
+    if (!b) { b = { sum: 0, count: 0 }; buckets.set(key, b); }
+    b.sum += m;
+    b.count++;
+  }
+  let best = null;
+  for (const b of buckets.values()) {
+    if (!best || b.count > best.count) best = b;
+  }
+  if (!best) return origin;
+  const studPhase = best.sum / best.count;
+  const targetOriginPhase = (studPhase + pitch * 0.5) % pitch;
+  const curPhase = ((origin % pitch) + pitch) % pitch;
+  let delta = targetOriginPhase - curPhase;
+  while (delta > pitch * 0.5) delta -= pitch;
+  while (delta <= -pitch * 0.5) delta += pitch;
+  return origin + delta;
+}
+
+/**
+ * Match intact native engine LEČO joints (`{ x, y, z0, z1, r, kind }`) that physically belong to
+ * `mb` (checking both strict 2D footprint containment and intact 12-gon cap/ceiling ring vertices).
+ * Returns `[x, y, z0, depth]` tuples matching `botJointPts` / `topJointPts` format.
+ */
+function matchNativeJointsInBody(mb, bb, joints) {
+  if (!joints || !joints.length || !mb || !mb.verts.length) return [];
+  const verts = mb.verts;
+  const out = [];
+  for (const j of joints) {
+    const r = j.r || LEGO_SOCK_R;
+    const pad = r + 0.08;
+    if (j.x < bb.minX + pad || j.x > bb.maxX - pad || j.y < bb.minY + pad || j.y > bb.maxY - pad) continue;
+    if (j.z1 < bb.minZ - 0.5 || j.z0 > bb.maxZ + 0.5) continue;
+    const r2 = (r + 0.28) * (r + 0.28);
+    let hits = 0;
+    for (let i = 0; i < verts.length; i++) {
+      const v = verts[i];
+      if (Math.abs(v[2] - j.z1) <= 0.45) {
+        const dx = v[0] - j.x, dy = v[1] - j.y;
+        if (dx * dx + dy * dy <= r2) {
+          hits++;
+          if (hits >= 8) break;
+        }
+      }
+    }
+    if (hits >= 8) out.push([j.x, j.y, j.z0, Math.max(0.4, j.z1 - j.z0)]);
+  }
+  return out;
 }
 
 function meshBBox(mb) {
@@ -1958,7 +2029,7 @@ function thinSeamPointsUniform(pts, maxTotal = 260) {
  * When `preserveHangingBot = true`, carves sockets directly into the coplanar `zBotCut` bottom face without
  * truncating hanging skirts/visors/drip-lips below `zBotCut` (e.g. C-180 cantilevered 180° visor).
  */
-function clipSingleBodyWithJoints(xyBodyMb, zBotCut, zTopCut, botPts, topPts, preserveHangingBot = false, fit = null) {
+function clipSingleBodyWithJoints(xyBodyMb, zBotCut, zTopCut, botPts, topPts, preserveHangingBot = false, fit = null, nativeOpts = null) {
   let mb = xyBodyMb;
   const b0 = meshBBox(mb);
   let botSockets = 0;
@@ -1972,6 +2043,8 @@ function clipSingleBodyWithJoints(xyBodyMb, zBotCut, zTopCut, botPts, topPts, pr
   const jR = Math.max(studR, sockR) + 0.36;
   const hadBotCut = zBotCut !== null && (preserveHangingBot ? (b0.minZ <= zBotCut + 0.08 && b0.maxZ > zBotCut + 0.5) : (b0.minZ < zBotCut - 0.02));
   const hadTopCut = zTopCut !== null && b0.maxZ > zTopCut + 0.02;
+  const nativeBotJoints = (nativeOpts && nativeOpts.nativeBotJoints) || null;
+  const nativeTopJoints = (nativeOpts && nativeOpts.nativeTopJoints) || null;
 
   if (hadBotCut) {
     const subBot = botPts.filter(([gx, gy]) =>
@@ -1984,6 +2057,9 @@ function clipSingleBodyWithJoints(xyBodyMb, zBotCut, zTopCut, botPts, topPts, pr
     mb = resB.mesh;
     botSockets = resB.studCount;
     botJointPts = resB.jointPts || [];
+  } else if (nativeBotJoints && nativeBotJoints.length) {
+    botJointPts = matchNativeJointsInBody(mb, b0, nativeBotJoints);
+    botSockets = botJointPts.length;
   }
   if (!mb.faces.length) return [];
 
@@ -1996,6 +2072,9 @@ function clipSingleBodyWithJoints(xyBodyMb, zBotCut, zTopCut, botPts, topPts, pr
     mb = resT.mesh;
     topStuds = resT.studCount;
     topJointPts = resT.jointPts || [];
+  } else if (nativeTopJoints && nativeTopJoints.length) {
+    topJointPts = matchNativeJointsInBody(mb, meshBBox(mb), nativeTopJoints);
+    topStuds = topJointPts.length;
   }
   if (!mb.faces.length) return [];
 
@@ -2029,8 +2108,12 @@ function clipSingleBodyWithJoints(xyBodyMb, zBotCut, zTopCut, botPts, topPts, pr
   return finalBodies.map((bMb) => {
     const bb = meshBBox(bMb);
     const qa = bMb.verifyManifold();
-    const bBot = assignPtsToBody(bMb, bb, botJointPts);
-    const bTop = assignPtsToBody(bMb, bb, topJointPts);
+    const bBot = (!hadBotCut && nativeBotJoints && nativeBotJoints.length)
+      ? matchNativeJointsInBody(bMb, bb, nativeBotJoints)
+      : assignPtsToBody(bMb, bb, botJointPts);
+    const bTop = (!hadTopCut && nativeTopJoints && nativeTopJoints.length)
+      ? matchNativeJointsInBody(bMb, bb, nativeTopJoints)
+      : assignPtsToBody(bMb, bb, topJointPts);
     const components = analyzeMeshComponentsWithJoints(bMb, bBot, bTop);
     return {
       mb: bMb,
@@ -2049,7 +2132,7 @@ function clipSingleBodyWithJoints(xyBodyMb, zBotCut, zTopCut, botPts, topPts, pr
   });
 }
 
-function clipBlockWithJoints(bandMb, xMin, xMax, yMin, yMax, zBotCut, zTopCut, botPts, topPts, preserveHangingBot = false, fit = null) {
+function clipBlockWithJoints(bandMb, xMin, xMax, yMin, yMax, zBotCut, zTopCut, botPts, topPts, preserveHangingBot = false, fit = null, nativeOpts = null) {
   let mb = bandMb;
   if (Number.isFinite(xMin)) mb = clipMeshByPlane(mb, 0, xMin, true).mesh;
   if (!mb.faces.length) return null;
@@ -2063,7 +2146,7 @@ function clipBlockWithJoints(bandMb, xMin, xMax, yMin, yMax, zBotCut, zTopCut, b
   const xyBodies = extractRigidBodyMeshes(mb);
   const subBlocks = [];
   for (const xyB of xyBodies) {
-    for (const sb of clipSingleBodyWithJoints(xyB, zBotCut, zTopCut, botPts, topPts, preserveHangingBot, fit)) {
+    for (const sb of clipSingleBodyWithJoints(xyB, zBotCut, zTopCut, botPts, topPts, preserveHangingBot, fit, nativeOpts)) {
       subBlocks.push(sb);
     }
   }
@@ -2077,11 +2160,12 @@ function clipBlockWithJoints(bandMb, xMin, xMax, yMin, yMax, zBotCut, zTopCut, b
  */
 function sliceBandGuaranteedConnected(
   bandMb, xCuts, yCuts, zBotCut, zTopCut, botPts, topPts,
-  requireBot, requireTop, preserveHangingBot = false, fit = null, minSideMm = 7.5
+  requireBot, requireTop, preserveHangingBot = false, fit = null, minSideMm = 7.5, nativeOpts = null
 ) {
   const xEdges = [-Infinity, ...xCuts, +Infinity];
   const yEdges = [-Infinity, ...yCuts, +Infinity];
   const sockR = (fit && fit.sockR) || LEGO_SOCK_R;
+  const zTopRef = zTopCut !== null ? zTopCut : (nativeOpts && nativeOpts.nativeTopZ != null ? nativeOpts.nativeTopZ : null);
 
   const isValidSingleBlock = (res) => {
     if (!res) return true;
@@ -2096,7 +2180,7 @@ function sliceBandGuaranteedConnected(
         return false;
       }
       if (requireBot && comp.botSockets < 1) return false;
-      if (requireTop && zTopCut !== null && comp.maxZ > zTopCut - 0.15 && comp.topStuds < 1) return false;
+      if (requireTop && zTopRef !== null && comp.maxZ > zTopRef - 0.5 && comp.topStuds < 1) return false;
       if ((requireBot || requireTop) && (comp.botSockets + comp.topStuds) < 1) return false;
     }
     if (!carveConeLogoOnBottom(res.mb, res.botJointPts || [], sockR, { dryRun: true }).placed) {
@@ -2141,7 +2225,7 @@ function sliceBandGuaranteedConnected(
     const getYBlock = (y0, y1) => {
       const yk = `${y0}|${y1}`;
       if (yCache.has(yk)) return yCache.get(yk);
-      const res = clipBlockWithJoints(stripMb, -Infinity, +Infinity, y0, y1, zBotCut, zTopCut, botPts, topPts, preserveHangingBot, fit);
+      const res = clipBlockWithJoints(stripMb, -Infinity, +Infinity, y0, y1, zBotCut, zTopCut, botPts, topPts, preserveHangingBot, fit, nativeOpts);
       yCache.set(yk, res);
       return res;
     };
@@ -2388,9 +2472,9 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
   const isCorrugated = Boolean(fitOpts && fitOpts.isCorrugated);
   const allowMultiLayerRoofStuds = Boolean(fitOpts && fitOpts.allowMultiLayerRoofStuds);
   const thinDenseCore = Boolean(fitOpts && fitOpts.thinDenseCore);
-  // Hlášení rop2stl #9: engine-placed LEČO studs/sockets ([x,y,z0,z1] mm) that the x/y
-  // piece cuts must NOT bisect — cuts are nudged into the joint gaps instead.
-  const avoidJointPts = Array.isArray(fitOpts && fitOpts.avoidJointPts)
+  // Hlášení rop2stl #9: collect engine-placed LEČO studs/sockets automatically from MeshBuilder._lecoJoints
+  // (transformed by scaleMeshToMm into slicer mm space) + optional explicit fitOpts.avoidJointPts fallback.
+  const explicitAvoidPts = Array.isArray(fitOpts && fitOpts.avoidJointPts)
     ? fitOpts.avoidJointPts.filter((a) => Array.isArray(a) && a.length >= 4 &&
         Number.isFinite(a[0]) && Number.isFinite(a[1]) && Number.isFinite(a[2]) && Number.isFinite(a[3]))
     : [];
@@ -2411,7 +2495,8 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
     const mb = scaleMeshToMm(item.mb, mmPerM, centerXY, globalMinZ);
     const bb = meshBBox(mb);
     const ray = buildPieceRay(mb, bb);
-    return { key: item.key, role: item.role, mb, bb, ray };
+    const joints = Array.isArray(mb._lecoJoints) ? mb._lecoJoints.slice() : [];
+    return { key: item.key, role: item.role, mb, bb, ray, joints };
   };
 
   const concreteShells = concreteRaw.map(mkShell);
@@ -2457,12 +2542,30 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
       for (const v of grassShell.mb.verts) {
         if (v[2] > zMinG) v[2] = zMinG + (v[2] - zMinG) * zScale;
       }
+      if (grassShell.joints.length) {
+        for (const j of grassShell.joints) {
+          if (j.z0 > zMinG) j.z0 = zMinG + (j.z0 - zMinG) * zScale;
+          if (j.z1 > zMinG) j.z1 = zMinG + (j.z1 - zMinG) * zScale;
+        }
+      }
       grassShell.bb = meshBBox(grassShell.mb);
       grassShell.ray = buildPieceRay(grassShell.mb, grassShell.bb);
     }
   }
 
   const allShells = [...concreteShells, ...addonShells];
+  // Unified slicer-space list of engine-placed LEČO joints (auto-tracked via MeshBuilder._lecoJoints,
+  // falling back to explicit fitOpts.avoidJointPts shifted by centerXY/globalMinZ if no _lecoJoints exist).
+  const avoidJointPts = [];
+  for (const sh of allShells) {
+    for (const j of sh.joints) avoidJointPts.push([j.x, j.y, j.z0, j.z1]);
+  }
+  if (!avoidJointPts.length && explicitAvoidPts.length) {
+    for (const [px, py, pz0, pz1] of explicitAvoidPts) {
+      avoidJointPts.push([px - centerXY[0], py - centerXY[1], pz0 - globalMinZ, pz1 - globalMinZ]);
+    }
+  }
+
   let gMinX = Infinity, gMaxX = -Infinity;
   let gMinY = Infinity, gMaxY = -Infinity;
   let gMinZ = Infinity, gMaxZ = -Infinity;
@@ -2474,11 +2577,16 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
   const spanX = gMaxX - gMinX;
   const spanY = gMaxY - gMinY;
 
-  // Global 8.0 mm LEČO stud grid centered on bunker
+  // Global 8.0 mm LEČO stud grid centered on bunker — when engine-placed LEČO studs exist,
+  // align originX/originY so cut planes sit at exact +4 mm midpoints between engine studs!
   const nxGrid = Math.max(1, Math.round(spanX / LEGO_BRICK_PITCH));
   const nyGrid = Math.max(1, Math.round(spanY / LEGO_BRICK_PITCH));
-  const originX = (gMinX + gMaxX) / 2 - (nxGrid * LEGO_BRICK_PITCH) / 2;
-  const originY = (gMinY + gMaxY) / 2 - (nyGrid * LEGO_BRICK_PITCH) / 2;
+  let originX = (gMinX + gMaxX) / 2 - (nxGrid * LEGO_BRICK_PITCH) / 2;
+  let originY = (gMinY + gMaxY) / 2 - (nyGrid * LEGO_BRICK_PITCH) / 2;
+  if (avoidJointPts.length) {
+    originX = alignOriginToJointPhase(originX, avoidJointPts.map(p => p[0]), LEGO_BRICK_PITCH);
+    originY = alignOriginToJointPhase(originY, avoidJointPts.map(p => p[1]), LEGO_BRICK_PITCH);
+  }
 
   const maxSpanXY = Math.max(spanX, spanY);
   const spanZ = gMaxZ - gMinZ;
@@ -2497,8 +2605,23 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
 
   // Precompute true horizontal contact plane between adjacent shells (handles hanging visors/skirts like C-180!)
   const shellContacts = [];
+  const shellNativeSeams = [];
   for (let si = 0; si < concreteShells.length - 1; si++) {
-    shellContacts.push(findShellContactZ(concreteShells[si], concreteShells[si + 1]));
+    const loSh = concreteShells[si];
+    const hiSh = concreteShells[si + 1];
+    const cz = findShellContactZ(loSh, hiSh);
+    shellContacts.push(cz);
+    // Detect native pre-studded engine interlock at this shell boundary (e.g. korpus rim studs <-> strecha rim sockets):
+    // preserve them intact instead of chopping at contactZ ± 0.08 and double-carving mismatched slicer joints!
+    const loStuds = loSh.joints.filter(j => j.kind === 'stud' && Math.abs(j.z0 - cz) <= 0.45);
+    const hiSocks = hiSh.joints.filter(j => j.kind === 'socket' && Math.abs(j.z0 - cz) <= 0.45);
+    const matedStuds = [];
+    const matedSocks = [];
+    for (const s of loStuds) {
+      const m = hiSocks.find(k => Math.hypot(s.x - k.x, s.y - k.y) <= 0.45);
+      if (m) { matedStuds.push(s); matedSocks.push(m); }
+    }
+    shellNativeSeams.push(matedStuds.length >= 2 ? { contactZ: cz, topStuds: matedStuds, botSockets: matedSocks } : null);
   }
 
   // Build ordered list of horizontal layer specs across the unified concrete stack!
@@ -2509,18 +2632,20 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
     const nextSh = si < concreteShells.length - 1 ? concreteShells[si + 1] : null;
     const prevContactZ = prevSh ? shellContacts[si - 1] : null;
     const nextContactZ = nextSh ? shellContacts[si] : null;
-    const hasHangingBot = prevSh !== null && sh.bb.minZ < prevContactZ - 0.15;
+    const prevNative = prevSh ? shellNativeSeams[si - 1] : null;
+    const nextNative = nextSh ? shellNativeSeams[si] : null;
+    const hasHangingBot = prevSh !== null && !prevNative && sh.bb.minZ < prevContactZ - 0.15;
 
-    const zStart = prevSh ? (hasHangingBot ? prevContactZ : (prevContactZ + 0.08)) : sh.bb.minZ;
-    const zEnd = nextSh ? (nextContactZ - 0.08) : findMainRoofTopZ(sh.ray, sh.bb);
+    const zStart = prevSh ? (prevNative || hasHangingBot ? prevContactZ : (prevContactZ + 0.08)) : sh.bb.minZ;
+    const zEnd = nextSh ? (nextNative ? nextContactZ : (nextContactZ - 0.08)) : findMainRoofTopZ(sh.ray, sh.bb);
     const shSpan = Math.max(1, zEnd - zStart);
 
     const minCourseH = 9.6;
     let internalCuts = chooseOptimalZCutPlanes(sh, zStart, zEnd, targetDz, minCourseH);
-    // Hlášení rop2stl #9: a horizontal z-cut slicing straight through a standing engine stud
-    // (z-cand inside the stud band at its xy) is avoided when alternatives exist.
+    // Hlášení rop2stl #9: a horizontal z-cut slicing straight through a standing engine stud or socket band
+    // is avoided when alternatives exist.
     if (avoidJointPts.length && internalCuts.length) {
-      const safe = internalCuts.filter((z) => !avoidJointPts.some(([, , z0, z1]) => z > z0 + 0.15 && z < z1 - 0.1));
+      const safe = internalCuts.filter((z) => !avoidJointPts.some(([, , z0, z1]) => z > z0 - 0.55 && z < z1 + 0.55));
       if (safe.length) internalCuts = safe;
     }
     const nCourses = internalCuts.length + 1;
@@ -2528,18 +2653,23 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
     for (let ci = 0; ci < nCourses; ci++) {
       const isFirstInShell = ci === 0;
       const isLastInShell = ci === nCourses - 1;
-      const zBotCut = isFirstInShell ? (prevSh ? zStart : null) : internalCuts[ci - 1];
-      const zTopCut = isLastInShell ? (nextSh ? zEnd : null) : internalCuts[ci];
+      const useNativeBot = isFirstInShell && Boolean(prevNative);
+      const useNativeTop = isLastInShell && Boolean(nextNative);
+      const zBotCut = isFirstInShell ? (prevSh && !useNativeBot ? zStart : null) : internalCuts[ci - 1];
+      const zTopCut = isLastInShell ? (nextSh && !useNativeTop ? zEnd : null) : internalCuts[ci];
 
       layers.push({
         sh,
         zBotCut,
         zTopCut,
         preserveHangingBot: isFirstInShell && hasHangingBot,
+        nativeBotJoints: useNativeBot ? prevNative.botSockets : [],
+        nativeTopJoints: useNativeTop ? nextNative.topStuds : [],
+        nativeTopZ: useNativeTop ? nextNative.contactZ : null,
         botMateSh: isFirstInShell ? prevSh : sh,
         topMateSh: isLastInShell ? nextSh : sh,
-        botSeamZ: isFirstInShell && prevSh ? (prevContactZ - 0.08) : zBotCut,
-        topSeamZ: isLastInShell && nextSh ? (nextContactZ + 0.08) : zTopCut,
+        botSeamZ: isFirstInShell && prevSh ? (useNativeBot ? prevContactZ : (prevContactZ - 0.08)) : zBotCut,
+        topSeamZ: isLastInShell && nextSh ? (useNativeTop ? nextContactZ : (nextContactZ + 0.08)) : zTopCut,
       });
     }
   }
@@ -2586,6 +2716,10 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
     for (let k = 0; k < layers.length - 1; k++) {
       const lo = layers[k];
       const hi = layers[k + 1];
+      if (lo.nativeTopJoints.length > 0 && hi.nativeBotJoints.length > 0) {
+        seamJoints.push([]);
+        continue;
+      }
       const zBotSeam = lo.zTopCut;
       const zTopSeam = hi.zBotCut;
       const avoidX = [...layerXCuts[k], ...layerXCuts[k + 1]];
@@ -2620,6 +2754,8 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
     const lo = layers[emptyInternalIdx];
     const hi = layers[emptyInternalIdx + 1];
     lo.zTopCut = hi.zTopCut;
+    lo.nativeTopJoints = hi.nativeTopJoints;
+    lo.nativeTopZ = hi.nativeTopZ;
     lo.topMateSh = hi.topMateSh;
     lo.topSeamZ = hi.topSeamZ;
     layers.splice(emptyInternalIdx + 1, 1);
@@ -2644,8 +2780,11 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
 
     const botPts = iz > 0 ? seamJoints[iz - 1] : [];
     const topPts = iz < layers.length - 1 ? seamJoints[iz] : [];
-    const requireBot = iz > 0 && botPts.length > 0;
-    const requireTop = iz < layers.length - 1 && topPts.length > 0;
+    const requireBot = iz > 0 && (botPts.length > 0 || L.nativeBotJoints.length > 0);
+    const requireTop = iz < layers.length - 1 && (topPts.length > 0 || L.nativeTopJoints.length > 0);
+    const nativeOpts = (L.nativeBotJoints.length || L.nativeTopJoints.length)
+      ? { nativeBotJoints: L.nativeBotJoints, nativeTopJoints: L.nativeTopJoints, nativeTopZ: L.nativeTopZ }
+      : null;
 
     // Partition bandMb into intrinsic physical rigid bodies FIRST so freestanding interior partition
     // walls never block outer perimeter slicing, and every physical brick becomes its own separate piece!
@@ -2661,7 +2800,7 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
       const subBlks = sliceBandGuaranteedConnected(
         bodyMb, bodyXCuts, bodyYCuts,
         L.zBotCut, L.zTopCut, botPts, topPts,
-        requireBot, requireTop, L.preserveHangingBot, fit, intrinsicMinSide
+        requireBot, requireTop, L.preserveHangingBot, fit, intrinsicMinSide, nativeOpts
       );
       for (const sb of subBlks) blocks.push(sb);
     }
@@ -2708,6 +2847,7 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
   const jE = Math.max(fit.studR, fit.sockR) + 0.36;
   let interlockRepaired = 0;
   for (let iz = 0; iz < layers.length - 1; iz++) {
+    if (layers[iz].nativeTopJoints.length > 0 && layers[iz + 1].nativeBotJoints.length > 0) continue;
     const lows = pieces.filter(p => p.iz === iz);
     const highs = pieces.filter(p => p.iz === iz + 1);
     if (!lows.length || !highs.length) continue;
@@ -3126,7 +3266,143 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
       buildGridCuts(grassShell.bb.minY, grassShell.bb.maxY, originY, targetBlockMm, 0, 20),
       pYs, gMaxClear + 2.8, grassShell.bb.minY, grassShell.bb.maxY
     );
+    // Hlášení rop2stl #9: nudge grass XY cuts between any engine-placed grass studs/sockets.
+    if (avoidJointPts.length) {
+      const gZLo = grassShell.bb.minZ - 0.4, gZHi = grassShell.bb.maxZ + 0.4;
+      const gsx = [], gsy = [];
+      for (const [px, py, pz0, pz1] of avoidJointPts) {
+        if (pz1 >= gZLo && pz0 <= gZHi) { gsx.push(px); gsy.push(py); }
+      }
+      if (gsx.length) gXCuts = nudgeCutsBetweenJointGaps(gXCuts, gsx, jointClearMm, grassShell.bb.minX, grassShell.bb.maxX);
+      if (gsy.length) gYCuts = nudgeCutsBetweenJointGaps(gYCuts, gsy, jointClearMm, grassShell.bb.minY, grassShell.bb.maxY);
+    }
 
+    // Detect if grassShell ALREADY has native engine bottom sockets mated to concrete top studs (opts.lego = true):
+    // preserve them natively without double-carving extra unmated slicer sockets!
+    const allConcreteTopStuds = [];
+    for (const csh of concreteShells) {
+      for (const j of csh.joints) {
+        if (j.kind === 'stud' && j.z0 >= grassShell.bb.minZ - 0.6 && j.z0 <= grassShell.bb.maxZ + 0.6) {
+          allConcreteTopStuds.push(j);
+        }
+      }
+    }
+    const nativeGrassBotSocks = grassShell.joints.filter(j => j.kind === 'socket');
+    const nativeGrassTopStuds = grassShell.joints.filter(j => j.kind === 'stud');
+    const nativeGrassMated = [];
+    for (const sock of nativeGrassBotSocks) {
+      const cStud = allConcreteTopStuds.find(s =>
+        Math.hypot(s.x - sock.x, s.y - sock.y) <= 0.45 && Math.abs(s.z0 - sock.z0) <= 0.45
+      );
+      if (!cStud) continue;
+      // Locate the concrete piece owning this native top stud
+      const hostP = concretePieces.find(cP =>
+        matchNativeJointsInBody(cP.mesh, cP.bbox, [cStud]).length > 0
+      );
+      if (hostP) nativeGrassMated.push({ sock, cStud, cPiece: hostP });
+    }
+
+    if (nativeGrassMated.length >= 2) {
+      const gxEdges = [-Infinity, ...gXCuts, +Infinity];
+      const gyEdges = [-Infinity, ...gYCuts, +Infinity];
+      const clipNativeGrassCell = (stripMb, y0, y1) => {
+        let mb = stripMb;
+        if (Number.isFinite(y0)) mb = clipMeshByPlane(mb, 1, y0, true).mesh;
+        if (!mb.faces.length) return null;
+        if (Number.isFinite(y1)) mb = clipMeshByPlane(mb, 1, y1, false).mesh;
+        if (!mb.faces.length) return null;
+        const bb = meshBBox(mb);
+        const ray = buildPieceRay(mb, bb);
+        const qa = mb.verifyManifold();
+        const localSocks = matchNativeJointsInBody(mb, bb, nativeGrassMated.map(m => m.sock));
+        const localTopStuds = matchNativeJointsInBody(mb, bb, nativeGrassTopStuds);
+        const placedItems = [];
+        for (const [sx, sy, sz, sd] of localSocks) {
+          const rec = nativeGrassMated.find(m => Math.abs(m.sock.x - sx) <= 0.1 && Math.abs(m.sock.y - sy) <= 0.1);
+          if (rec) placedItems.push({ x: sx, y: sy, z: sz, depth: sd, cand: { cPiece: rec.cPiece, zCTop: rec.cStud.z0, zGBot: sz, sockD: sd }, native: true });
+        }
+        const comps = analyzeMeshComponentsWithJoints(mb, placedItems.map(pi => [pi.x, pi.y, pi.z]), localTopStuds);
+        const valid = qa.watertight && placedItems.length >= 1 &&
+          (bb.maxX - bb.minX) >= 7.5 && (bb.maxY - bb.minY) >= 7.5 && (bb.maxZ - bb.minZ) >= 2.8 &&
+          comps.length > 0 && comps.every(cm => cm.botSockets >= 1) &&
+          carveConeLogoOnBottom(mb, placedItems.map(pi => [pi.x, pi.y, pi.z]), fit.sockR, { dryRun: true }).placed;
+        return {
+          valid,
+          native: true,
+          preSocketMb: mb,
+          mb,
+          qa,
+          bb,
+          ray,
+          comps,
+          botSockets: placedItems.length,
+          placedItems,
+          nativeTopStuds: localTopStuds,
+        };
+      };
+
+      const gXInts = [];
+      for (let xi = 0; xi < gxEdges.length - 1; xi++) gXInts.push([gxEdges[xi], gxEdges[xi + 1]]);
+      const solveNativeGrassStrip = (x0, x1) => {
+        let stripMb = grassShell.mb;
+        if (Number.isFinite(x0)) stripMb = clipMeshByPlane(stripMb, 0, x0, true).mesh;
+        if (!stripMb.faces.length) return { ok: true, blocks: [] };
+        if (Number.isFinite(x1)) stripMb = clipMeshByPlane(stripMb, 0, x1, false).mesh;
+        if (!stripMb.faces.length) return { ok: true, blocks: [] };
+
+        const yCache = new Map();
+        const getCell = (y0, y1) => {
+          const k = `${y0}|${y1}`;
+          if (!yCache.has(k)) yCache.set(k, clipNativeGrassCell(stripMb, y0, y1));
+          return yCache.get(k);
+        };
+        const yInts = [];
+        for (let yi = 0; yi < gyEdges.length - 1; yi++) yInts.push([gyEdges[yi], gyEdges[yi + 1]]);
+        while (true) {
+          const results = yInts.map(([y0, y1]) => getCell(y0, y1));
+          const badIdx = results.findIndex(r => r !== null && !r.valid);
+          if (badIdx === -1) return { ok: true, blocks: results.filter(Boolean) };
+          if (yInts.length <= 1) return { ok: false, blocks: results.filter(Boolean) };
+          const mergePrev = badIdx > 0 && (badIdx === yInts.length - 1 || results[badIdx - 1] !== null);
+          if (mergePrev) {
+            yInts[badIdx - 1] = [yInts[badIdx - 1][0], yInts[badIdx][1]];
+            yInts.splice(badIdx, 1);
+          } else {
+            yInts[badIdx] = [yInts[badIdx][0], yInts[badIdx + 1][1]];
+            yInts.splice(badIdx + 1, 1);
+          }
+        }
+      };
+
+      while (true) {
+        const sRes = gXInts.map(([x0, x1]) => solveNativeGrassStrip(x0, x1));
+        const badIdx = sRes.findIndex(sr => !sr.ok);
+        if (badIdx === -1 || gXInts.length <= 1) {
+          for (const sr of sRes) {
+            for (const gb of sr.blocks) {
+              grassBlockData.push(gb);
+              for (const pi of gb.placedItems) {
+                const cP = pi.cand.cPiece;
+                if (!cP.topJointPts.some(([tx, ty]) => Math.hypot(tx - pi.x, ty - pi.y) <= 0.45)) {
+                  cP.topJointPts.push([pi.x, pi.y, pi.cand.zCTop]);
+                  cP.topStuds++;
+                  totalStuds++;
+                }
+              }
+            }
+          }
+          break;
+        }
+        const mergePrev = badIdx > 0 && (badIdx === gXInts.length - 1 || sRes[badIdx - 1].blocks.length > 0);
+        if (mergePrev) {
+          gXInts[badIdx - 1] = [gXInts[badIdx - 1][0], gXInts[badIdx][1]];
+          gXInts.splice(badIdx, 1);
+        } else {
+          gXInts[badIdx] = [gXInts[badIdx][0], gXInts[badIdx + 1][1]];
+          gXInts.splice(badIdx + 1, 1);
+        }
+      }
+    } else {
     const isNearCut = (val, cuts) => cuts.some(c => Math.abs(val - c) < 3.15);
     const grassCandidates = [];
     const ixStart = Math.ceil((grassShell.bb.minX - originX) / LEGO_BRICK_PITCH);
@@ -3306,15 +3582,18 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
         }
       }
     }
+    }
   }
 
   // Pass 4: When `roofStudsOpt && !grassShell`, queue exposed roof top studs on concrete roof surfaces
   if (roofStudsOpt && !grassShell) {
     const isLomeny = allowMultiLayerRoofStuds;
     const maxIz = layers.length - 1;
+    const nativeRoofStuds = concreteShells.flatMap(sh => sh.joints.filter(j => j.kind === 'stud'));
     for (const p of concretePieces) {
       if (p.iz !== maxIz && !isLomeny) continue;
       const pRay = ensurePieceRay(p);
+      const existingNative = matchNativeJointsInBody(p.mesh, p.bbox, nativeRoofStuds);
       const gx0 = originX + Math.ceil((p.bbox.minX + 2.6 - originX) / LEGO_BRICK_PITCH) * LEGO_BRICK_PITCH;
       const gy0 = originY + Math.ceil((p.bbox.minY + 2.6 - originY) / LEGO_BRICK_PITCH) * LEGO_BRICK_PITCH;
       for (let gx = gx0; gx <= p.bbox.maxX - 2.6; gx += LEGO_BRICK_PITCH) {
@@ -3323,6 +3602,7 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
           const host = findExposedConcreteAt(gx, gy, null);
           if (!host || host.piece !== p) continue;
           if ((p.topJointPts || []).some(([tx, ty]) => Math.hypot(tx - gx, ty - gy) < fit.studR * 2 + 0.5)) continue;
+          if (existingNative.some(([nx, ny, nz]) => Math.hypot(nx - gx, ny - gy) < fit.studR * 2 + 0.5 && Math.abs(nz - host.zCTop) < 2.5)) continue;
           addConcreteOp(p, {
             x: gx,
             y: gy,
@@ -3374,29 +3654,39 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
   const gIz = layers.length;
   for (const gb of grassBlockData) {
     if (!gb.qa.watertight) continue;
-    const keptItems = gb.placedItems.filter(pi => acceptedGrassStudKeys.has(ptKey(pi.x, pi.y)));
-    if (keptItems.length < gb.placedItems.length && keptItems.length > 0) {
-      const sub = keptItems.map(pi => ({
-        x: pi.x, y: pi.y, r: fit.sockR, depth: pi.cand.sockD, isStud: false,
-        zApprox: pi.cand.zGBot, zApproxTol: 0.55, cand: pi.cand,
-      }));
-      const resRe = carvePlanarSurfaceJoints(gb.preSocketMb, buildPieceRay(gb.preSocketMb, gb.bb), 'bottom', sub, { maxTilt: 0.28 });
-      const qaRe = resRe.count > 0 ? resRe.mesh.verifyManifold() : null;
-      if (qaRe && qaRe.watertight) {
-        gb.mb = resRe.mesh;
-        gb.qa = qaRe;
-        gb.botSockets = resRe.count;
-        gb.placedItems = resRe.jointPts.map(([x, y, z, it]) => ({ x, y, z, cand: it.cand }));
+    if (!gb.native) {
+      const keptItems = gb.placedItems.filter(pi => acceptedGrassStudKeys.has(ptKey(pi.x, pi.y)));
+      if (keptItems.length < gb.placedItems.length && keptItems.length > 0) {
+        const sub = keptItems.map(pi => ({
+          x: pi.x, y: pi.y, r: fit.sockR, depth: pi.cand.sockD, isStud: false,
+          zApprox: pi.cand.zGBot, zApproxTol: 0.55, cand: pi.cand,
+        }));
+        const resRe = carvePlanarSurfaceJoints(gb.preSocketMb, buildPieceRay(gb.preSocketMb, gb.bb), 'bottom', sub, { maxTilt: 0.28 });
+        const qaRe = resRe.count > 0 ? resRe.mesh.verifyManifold() : null;
+        if (qaRe && qaRe.watertight) {
+          gb.mb = resRe.mesh;
+          gb.qa = qaRe;
+          gb.botSockets = resRe.count;
+          gb.placedItems = resRe.jointPts.map(([x, y, z, it]) => ({ x, y, z, cand: it.cand }));
+        }
       }
     }
-    const botJointPts = gb.placedItems.map(pi => [pi.x, pi.y, pi.z]);
+    const botJointPts = gb.placedItems.map(pi => pi.depth ? [pi.x, pi.y, pi.z, pi.depth] : [pi.x, pi.y, pi.z]);
     const baseRay = buildPieceRay(gb.mb, gb.bb);
     let gStuds = 0;
     const exposedTopStudPts = [];
     const topJointPts = [];
+    if (gb.native && Array.isArray(gb.nativeTopStuds) && gb.nativeTopStuds.length) {
+      for (const [sx, sy, sz] of gb.nativeTopStuds) {
+        topJointPts.push([sx, sy, sz]);
+        exposedTopStudPts.push([sx, sy, sz]);
+        gStuds++;
+        totalStuds++;
+      }
+    }
 
     // Volba "Study na střeše" s záhozem: studové kolíky přísně UVNITŘ půdorysu každého dílku trávy!
-    if (roofStudsOpt && grassShell) {
+    if (roofStudsOpt && grassShell && !(gb.native && gb.nativeTopStuds && gb.nativeTopStuds.length > 0)) {
       const rChk = fit.studR + 0.15;
       const offs = [[0, 0]];
       for (let k = 0; k < 8; k++) {
@@ -3688,7 +3978,8 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
       (p.exposedBotSocketPts || []).map(([ex, ey]) => `${Math.round(ex * 10)}|${Math.round(ey * 10)}`)
     );
     let exposedBotCount = 0;
-    for (const [bx, by, bz] of (p.botJointPts || [])) {
+    for (const bpt of (p.botJointPts || [])) {
+      const [bx, by, bz, bDepth] = bpt;
       const isExposedBot = exposedBotSet.has(`${Math.round(bx * 10)}|${Math.round(by * 10)}`);
       const matchedLo = pieces.some(lo =>
         lo !== p && lo.role !== 'periscope' &&
@@ -3703,7 +3994,7 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
       // Check 3D anti-stud containment against ray (handles both horizontal and tilted e.g. 10% A-sikmy undersides!)
       const rWall = fit.sockR + 0.14;
       const zCheckBase = bz !== undefined ? bz : p.bbox.minZ;
-      const sockLen = p.mat === 'grass' ? LEGO_SLOPE_SOCK_H : fit.sockH;
+      const sockLen = (bDepth > 0) ? bDepth : (p.mat === 'grass' ? LEGO_SLOPE_SOCK_H : fit.sockH);
       let sockOk = true;
       for (let k = 0; k < 8; k++) {
         const a = (k / 8) * Math.PI * 2;

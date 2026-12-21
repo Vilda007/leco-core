@@ -496,7 +496,11 @@ export function cleanUnionMeshCsg(wasm, mb, weldEps = 1e-4, minVol = 0.01) {
   try {
     const uni = unionMbToManifold(wasm, mb, 1.0, scope, minVol);
     if (uni.isEmpty()) return mb;
-    return manifoldToMb(uni, 1.0, weldEps);
+    const out = manifoldToMb(uni, 1.0, weldEps);
+    if (Array.isArray(mb._lecoJoints) && mb._lecoJoints.length) {
+      out._lecoJoints = mb._lecoJoints.map(j => ({ ...j }));
+    }
+    return out;
   } catch (_) {
     return mb;
   } finally {
@@ -515,6 +519,7 @@ export function booleanFuseStudsCsg(wasm, mb, studs, segs = 12, weldEps = 1e-4) 
   try {
     const baseMf = unionMbToManifold(wasm, mb, 1.0, scope, 0.005);
     if (baseMf.isEmpty()) return null;
+    const baseVol = baseMf.volume();
     const cyls = [];
     for (const s of studs) {
       const h = s.zTop - s.zBot;
@@ -525,6 +530,8 @@ export function booleanFuseStudsCsg(wasm, mb, studs, segs = 12, weldEps = 1e-4) 
     if (!cyls.length) return null;
     const merged = scope.track(wasm.Manifold.union([baseMf, ...cyls]));
     if (merged.isEmpty()) return null;
+    // Guard: a union with additive studs must never lose the base solid volume.
+    if (baseVol > 1.0 && merged.volume() < baseVol * 0.95) return null;
     return manifoldToMb(merged, 1.0, weldEps);
   } catch (_) {
     return null;

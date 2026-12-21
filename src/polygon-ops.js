@@ -860,6 +860,19 @@ export class MeshBuilder {
     for (const [a, b, c] of other.faces) {
       this.addTri(idxMap[a], idxMap[b], idxMap[c]);
     }
+    if (Array.isArray(other._lecoJoints) && other._lecoJoints.length) {
+      if (!Array.isArray(this._lecoJoints)) this._lecoJoints = [];
+      for (const j of other._lecoJoints) {
+        this._lecoJoints.push({
+          x: j.x * scaleFactor,
+          y: j.y * scaleFactor,
+          z0: j.z0 * scaleFactor,
+          z1: j.z1 * scaleFactor,
+          r: j.r * scaleFactor,
+          kind: j.kind,
+        });
+      }
+    }
   }
 
   /**
@@ -1089,10 +1102,12 @@ export function addLegoStudCap(mb, outerCCW, holeCWs = [], z, studPts = [], mmPe
   const h = (studHMm != null ? studHMm : LEGO_H) / mmPerM;
   const ringsHoleCW = [];
   const ringsSideCCW = [];
+  if (!Array.isArray(mb._lecoJoints)) mb._lecoJoints = [];
   for (const [x, y] of studPts) {
     const ring = legoStudRing(x, y, 12, r);
     ringsSideCCW.push(ring);
     ringsHoleCW.push([...ring].reverse());
+    mb._lecoJoints.push({ x, y, z0: z, z1: z + h, r, kind: 'stud' });
   }
   mb.addHorizontalCap(outerCCW, [...(holeCWs || []), ...ringsHoleCW], z, true);
   for (const ring of ringsSideCCW) mbAddStud(mb, ring, z, h);
@@ -1111,6 +1126,7 @@ export function addLegoSocketCap(mb, outerCCW, holeCWs = [], z, socketPts = [], 
   const depth = (sockHMm != null ? sockHMm : (LEGO_H + LEGO_SOCKET_CLEAR_H)) / mmPerM;
   const zTop = z + depth;
   const sockHoleCWs = [];
+  if (!Array.isArray(mb._lecoJoints)) mb._lecoJoints = [];
   for (const [x, y] of socketPts) {
     const rc = legoStudRing(x, y, 12, rSock); // CCW
     const rcw = ensureCW(rc);
@@ -1119,6 +1135,7 @@ export function addLegoSocketCap(mb, outerCCW, holeCWs = [], z, socketPts = [], 
       mb.addVerticalWall(rcw[k], rcw[(k + 1) % rcw.length], z, zTop);
     }
     mb.addHorizontalCap(rc, [], zTop, false);
+    mb._lecoJoints.push({ x, y, z0: z, z1: zTop, r: rSock, kind: 'socket' });
   }
   mb.addHorizontalCap(outerCCW, [...(holeCWs || []), ...sockHoleCWs], z, false);
 }
