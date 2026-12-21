@@ -3258,14 +3258,27 @@ function _sliceShellsIntoLegoPiecesImpl(concreteRaw, topAddonRaw, fitOpts, csg) 
   const grassBlockData = [];
   if (grassShell) {
     const gMaxClear = activePeriscopes.length ? Math.max(...activePeriscopes.map(p => p.rDome)) : 0;
+    const topLayerIdx = layers.length - 1;
+    const topIsOdd = topLayerIdx >= 0 ? ((topLayerIdx % 2) === 1) : false;
+    const gStaggerX = topIsOdd ? 0 : staggerXMm;
+    const gStaggerY = topIsOdd ? 0 : staggerYMm;
+    const topXCuts = topLayerIdx >= 0 ? (layerXCuts[topLayerIdx] || []) : [];
+    const topYCuts = topLayerIdx >= 0 ? (layerYCuts[topLayerIdx] || []) : [];
     let gXCuts = nudgeCutsAwayFromPoints(
-      buildGridCuts(grassShell.bb.minX, grassShell.bb.maxX, originX, targetBlockMm, 0, 20),
+      buildGridCuts(grassShell.bb.minX, grassShell.bb.maxX, originX, targetBlockMm, gStaggerX, 20),
       pXs, gMaxClear + 2.8, grassShell.bb.minX, grassShell.bb.maxX
     );
     let gYCuts = nudgeCutsAwayFromPoints(
-      buildGridCuts(grassShell.bb.minY, grassShell.bb.maxY, originY, targetBlockMm, 0, 20),
+      buildGridCuts(grassShell.bb.minY, grassShell.bb.maxY, originY, targetBlockMm, gStaggerY, 20),
       pYs, gMaxClear + 2.8, grassShell.bb.minY, grassShell.bb.maxY
     );
+    // Ensure grass cuts never coincide with the top concrete layer's cuts (staggered bridging / "přeplátování")
+    if (topXCuts.length) {
+      gXCuts = nudgeCutsAwayFromPoints(gXCuts, topXCuts, LEGO_BRICK_PITCH * 0.9, grassShell.bb.minX, grassShell.bb.maxX);
+    }
+    if (topYCuts.length) {
+      gYCuts = nudgeCutsAwayFromPoints(gYCuts, topYCuts, LEGO_BRICK_PITCH * 0.9, grassShell.bb.minY, grassShell.bb.maxY);
+    }
     // Hlášení rop2stl #9: nudge grass XY cuts between any engine-placed grass studs/sockets.
     if (avoidJointPts.length) {
       const gZLo = grassShell.bb.minZ - 0.4, gZHi = grassShell.bb.maxZ + 0.4;
